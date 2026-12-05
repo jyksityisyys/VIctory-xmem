@@ -145,6 +145,10 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_inner(path, false)
+}
+
+fn translate_inner(path: &[u16], allow_ps5_override: bool) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -159,6 +163,25 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
+    // The override applies only after resolving a registered virtual drive.
+    // File opens opt in only for read-only OPEN_EXISTING requests; metadata
+    // queries use the same path so the title sees the replacement file.
+    if allow_ps5_override
+        && let Some(override_path) =
+            super::dualsense_icons::redirect(&String::from_utf16_lossy(rest))
+    {
+        let absolute =
+            std::fs::canonicalize(&override_path).unwrap_or_else(|_| override_path.clone());
+        let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+        const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if wide.len() >= LONG && !wide.starts_with(&VERBATIM) {
+            let mut prefixed = VERBATIM.to_vec();
+            prefixed.extend_from_slice(&wide);
+            wide = prefixed;
+        }
+        wide.push(0);
+        return Some(wide);
+    }
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
@@ -194,6 +217,14 @@ impl Wide {
 }
 
 fn wide(path: *const u16) -> Wide {
+    wide_inner(path, false)
+}
+
+fn wide_read(path: *const u16) -> Wide {
+    wide_inner(path, true)
+}
+
+fn wide_inner(path: *const u16, allow_ps5_override: bool) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
@@ -202,7 +233,7 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
+    let host = translate_inner(path_slice, allow_ps5_override);
     trace(path_slice, host.as_deref());
     Wide(path, host)
 }
@@ -219,6 +250,14 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_inner(path, false)
+}
+
+fn narrow_read(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_inner(path, true)
+}
+
+fn narrow_inner(path: *const c_char, allow_ps5_override: bool) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -240,7 +279,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
+    let host = translate_inner(&wide, allow_ps5_override);
     trace(&wide, host.as_deref());
     host
 }
@@ -258,6 +297,40 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+fn is_read_only_open(access: u32, disposition: u32, flags: u32) -> bool {
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const WRITE_MASK: u32 = 0x0200_0000 // MAXIMUM_ALLOWED
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000 // GENERIC_WRITE
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0002 // FILE_WRITE_DATA
+        | 0x0000_0004 // FILE_APPEND_DATA
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+    disposition == OPEN_EXISTING
+        && access & WRITE_MASK == 0
+        && flags & FILE_FLAG_DELETE_ON_CLOSE == 0
+}
+
+fn create_file2_flags(params: *const c_void) -> u32 {
+    if params.is_null() {
+        return 0;
+    }
+    // SAFETY: CREATEFILE2_EXTENDED_PARAMETERS starts with dwSize,
+    // dwFileAttributes, and dwFileFlags.
+    unsafe {
+        let words = params.cast::<u32>();
+        if words.read_unaligned() >= 12 {
+            words.add(2).read_unaligned()
+        } else {
+            0
+        }
+    }
+}
+
 // kernel32 and its file API sets.
 
 pub(crate) extern "system" fn CreateFileW(
@@ -269,7 +342,7 @@ pub(crate) extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_inner(path, is_read_only_open(access, disposition, flags));
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -290,7 +363,7 @@ pub(crate) extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    match narrow_inner(path, is_read_only_open(access, disposition, flags)) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -324,7 +397,10 @@ pub(crate) extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_inner(
+        path,
+        is_read_only_open(access, disposition, create_file2_flags(params)),
+    );
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -364,7 +440,7 @@ pub(crate) extern "system" fn SetFileAttributesW(path: *const u16, attributes: u
 }
 
 pub(crate) extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
+    match narrow_read(path) {
         Some(p) => {
             host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
                 p.as_ptr(),
@@ -391,7 +467,7 @@ pub(crate) extern "system" fn GetFileAttributesExW(
     level: i32,
     info: *mut c_void,
 ) -> i32 {
-    let p = wide(path);
+    let p = wide_read(path);
     host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
@@ -400,7 +476,7 @@ pub(crate) extern "system" fn GetFileAttributesExW(
 }
 
 pub(crate) extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
-    let p = wide(path);
+    let p = wide_read(path);
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
